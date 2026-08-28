@@ -83,6 +83,13 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
     return malloc(size);
 }
 
+static inline void *
+ngx_palloc(ngx_pool_t *pool, size_t size)
+{
+    (void)pool;
+    return malloc(size);
+}
+
 /*
  * nginx ngx_snprintf writes at most `max` bytes to buf, NO null terminator.
  * Returns pointer past last written byte.

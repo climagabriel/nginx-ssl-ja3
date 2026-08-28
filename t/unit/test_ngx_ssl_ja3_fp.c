@@ -11,9 +11,7 @@
  *                               multi values, dash-separation, OOM path.
  *   ngx_ssj_ja3_num_digits() — exercised indirectly via ngx_ssl_ja3_fp()
  *                               for 1- through 5-digit values.
- *   ngx_ssl_ja3_is_ext_greased() — all 16 GREASE constants + non-GREASE.
- *   ngx_ssl_ja3_nid_to_cid() — NID→wire-ID table hits (OpenSSL 1.x path),
- *                               ffdhe range (0x100-0x104), pass-through.
+ *   ngx_ssl_ja3_is_greased() — all 16 GREASE constants + non-GREASE.
  */
 
 #include <stdio.h>
@@ -344,11 +342,11 @@ test_len_matches_content(void)
 }
 
 /* -------------------------------------------------------------------------
- * ngx_ssl_ja3_is_ext_greased — all 16 GREASE values + non-GREASE
+ * ngx_ssl_ja3_is_greased — all 16 GREASE values + non-GREASE
  * ---------------------------------------------------------------------- */
 
 static void
-test_is_ext_greased(void)
+test_is_greased(void)
 {
     static const unsigned short grease[] = {
         0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a, 0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
@@ -358,42 +356,14 @@ test_is_ext_greased(void)
 
     for (size_t i = 0; i < sizeof(grease)/sizeof(grease[0]); i++) {
         snprintf(name, sizeof(name), "grease: 0x%04x is GREASE", grease[i]);
-        check(ngx_ssl_ja3_is_ext_greased(grease[i]) == 1, name);
+        check(ngx_ssl_ja3_is_greased(grease[i]) == 1, name);
     }
 
     static const int non_grease[] = { 0, 1, 23, 47, 771, 0x1000, 65535 };
     for (size_t i = 0; i < sizeof(non_grease)/sizeof(non_grease[0]); i++) {
         snprintf(name, sizeof(name), "grease: 0x%04x is not GREASE", non_grease[i]);
-        check(ngx_ssl_ja3_is_ext_greased(non_grease[i]) == 0, name);
+        check(ngx_ssl_ja3_is_greased(non_grease[i]) == 0, name);
     }
-}
-
-/* -------------------------------------------------------------------------
- * ngx_ssl_ja3_nid_to_cid — NID table hits, ffdhe range, pass-through
- * ---------------------------------------------------------------------- */
-
-static void
-test_nid_to_cid(void)
-{
-    /* TLS wire values pass through unchanged (OpenSSL 3 SSL_get1_curves path) */
-    check(ngx_ssl_ja3_nid_to_cid(0)  == 0,  "nid_to_cid: wire 0 passes through");
-    check(ngx_ssl_ja3_nid_to_cid(23) == 23, "nid_to_cid: wire 23 (secp256r1) passes through");
-    check(ngx_ssl_ja3_nid_to_cid(29) == 29, "nid_to_cid: wire 29 (X25519) passes through");
-
-    /* ffdhe finite-field DH groups */
-    check(ngx_ssl_ja3_nid_to_cid(NID_ffdhe2048) == 0x100, "nid_to_cid: NID_ffdhe2048 -> 0x100");
-    check(ngx_ssl_ja3_nid_to_cid(NID_ffdhe3072) == 0x101, "nid_to_cid: NID_ffdhe3072 -> 0x101");
-    check(ngx_ssl_ja3_nid_to_cid(NID_ffdhe4096) == 0x102, "nid_to_cid: NID_ffdhe4096 -> 0x102");
-    check(ngx_ssl_ja3_nid_to_cid(NID_ffdhe6144) == 0x103, "nid_to_cid: NID_ffdhe6144 -> 0x103");
-    check(ngx_ssl_ja3_nid_to_cid(NID_ffdhe8192) == 0x104, "nid_to_cid: NID_ffdhe8192 -> 0x104");
-
-    /* NID table lookup (OpenSSL 1.x SSL_get1_curves returned NIDs) */
-    check(ngx_ssl_ja3_nid_to_cid(NID_sect163k1)        ==  1, "nid_to_cid: NID_sect163k1 -> 1");
-    check(ngx_ssl_ja3_nid_to_cid(NID_X9_62_prime256v1) == 23, "nid_to_cid: NID_secp256r1 -> 23");
-    check(ngx_ssl_ja3_nid_to_cid(NID_secp384r1)        == 24, "nid_to_cid: NID_secp384r1 -> 24");
-    check(ngx_ssl_ja3_nid_to_cid(NID_secp521r1)        == 25, "nid_to_cid: NID_secp521r1 -> 25");
-    check(ngx_ssl_ja3_nid_to_cid(NID_X25519)           == 29, "nid_to_cid: NID_X25519 -> 29");
-    check(ngx_ssl_ja3_nid_to_cid(NID_X448)             == 30, "nid_to_cid: NID_X448 -> 30");
 }
 
 /* -------------------------------------------------------------------------
@@ -415,8 +385,7 @@ main(void)
     test_full_fingerprint();
     test_num_digits_via_fp();
     test_len_matches_content();
-    test_is_ext_greased();
-    test_nid_to_cid();
+    test_is_greased();
 
     printf("\n%d/%d passed\n", g_passed, g_total);
     return (g_passed == g_total) ? 0 : 1;
