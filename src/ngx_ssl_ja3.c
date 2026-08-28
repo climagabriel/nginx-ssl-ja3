@@ -282,7 +282,10 @@ ngx_ssl_ja3(ngx_connection_t *c, ngx_pool_t *pool, ngx_ssl_ja3_t *ja3) {
         return NGX_DECLINED;
     }
 
-    if (! c->ssl->handshaked) {
+    /* A 0-RTT request is processed before SSL_is_init_finished() sets
+     * handshaked; the ClientHello callback has already stashed the
+     * fingerprint data by then, so accept either. */
+    if (! c->ssl->handshaked && ! c->ssl->fingerprints_collected) {
         return NGX_DECLINED;
     }
 

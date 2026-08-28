@@ -10,7 +10,7 @@ index 2b1d107df..a382ffca0 100644
      }
  
      if (SSL_set_ex_data(sc->connection, ngx_ssl_connection_index, c) == 0) {
-@@ -1675,6 +1676,202 @@ ngx_ssl_set_session(ngx_connection_t *c, ngx_ssl_session_t *session)
+@@ -1675,6 +1676,204 @@ ngx_ssl_set_session(ngx_connection_t *c, ngx_ssl_session_t *session)
      return NGX_OK;
  }
  
@@ -207,6 +207,8 @@ index 2b1d107df..a382ffca0 100644
 +        }
 +    }
 +
++    c->ssl->fingerprints_collected = 1;
++
 +    return 1;
 +}
 +/* ----- JA3 HACK END -------------------------------------------------------*/
@@ -229,7 +231,7 @@ diff --git a/src/event/ngx_event_openssl.h b/src/event/ngx_event_openssl.h
 index 6d171229c..bc665c6f7 100644
 --- a/src/event/ngx_event_openssl.h
 +++ b/src/event/ngx_event_openssl.h
-@@ -133,6 +133,20 @@ struct ngx_ssl_connection_s {
+@@ -133,6 +133,22 @@ struct ngx_ssl_connection_s {
      unsigned                    in_ocsp:1;
      unsigned                    early_preread:1;
      unsigned                    write_blocked:1;
@@ -246,6 +248,8 @@ index 6d171229c..bc665c6f7 100644
 +
 +    size_t                      point_formats_sz;
 +    unsigned char              *point_formats;
++
++    unsigned                    fingerprints_collected:1;
 +/* ----- JA3 HACK END -------------------------------------------------------*/
  };
  

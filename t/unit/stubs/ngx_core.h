@@ -48,6 +48,7 @@ typedef struct {
 
     size_t          point_formats_sz;
     unsigned char  *point_formats;
+    unsigned        fingerprints_collected:1;
 } ngx_ssl_connection_t;
 
 typedef struct ngx_connection_s ngx_connection_t;
