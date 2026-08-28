@@ -33,7 +33,7 @@ plan(skip_all => 'IO::Socket::SSL not installed') if $@;
 eval { IO::Socket::SSL::SSL_VERIFY_NONE(); };
 plan(skip_all => 'IO::Socket::SSL too old') if $@;
 
-my $t = Test::Nginx->new()->has_daemon('openssl')->plan(11);
+my $t = Test::Nginx->new()->has_daemon('openssl')->plan(13);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -141,6 +141,15 @@ sub body {
          'ja3: raw fingerprint format matches spec');
 }
 
+# The extensions field must be populated: every real ClientHello carries
+# extensions, and an empty field here means the msg_callback collection
+# silently failed (regression seen with SSL_CTX-level registration).
+{
+    my $r = http_get_via_ssl('/ja3');
+    like(body($r), qr/^\d+,[0-9-]*,\d[0-9-]*,/,
+         'ja3: extensions field is non-empty');
+}
+
 # Test 3: raw fingerprint starts with a valid TLS version number
 #         TLS 1.0=769, TLS 1.1=770, TLS 1.2=771, TLS 1.3=772
 {
@@ -205,6 +214,16 @@ sub body {
     my $h1 = body(http_get_via_ssl('/ja3hash', %opts));
     my $h2 = body(http_get_via_ssl('/ja3hash', %opts));
     is($h1, $h2, 'ja3hash: repeatable under identical TLS 1.2 / AES128-SHA settings');
+}
+
+# Test 10: TLS 1.3 fingerprint reports the ClientHello legacy_version (771),
+# not the negotiated version (772) -- JA3 is defined over the ClientHello.
+{
+    my $fp = body(http_get_via_ssl('/ja3', SSL_version => 'TLSv1_3'));
+    SKIP: {
+        skip 'TLS 1.3 not supported by client', 1 if $fp eq '';
+        like($fp, qr/^771,/, 'ja3: TLS 1.3 version field is legacy_version 771');
+    }
 }
 
 ###############################################################################

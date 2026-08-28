@@ -73,6 +73,7 @@ ngx_http_ssl_ja3_hash(ngx_http_request_t *r,
     u_char                         hash[17] = {0};
 
     if (r->connection == NULL) {
+        v->not_found = 1;
         return NGX_OK;
     }
 
@@ -83,7 +84,8 @@ ngx_http_ssl_ja3_hash(ngx_http_request_t *r,
     }
 
     if (ngx_ssl_ja3(r->connection, r->pool, &ja3) == NGX_DECLINED) {
-        return NGX_ERROR;
+        v->not_found = 1;
+        return NGX_OK;
     }
 
     ngx_ssl_ja3_fp(r->pool, &ja3, &fp);
@@ -95,7 +97,7 @@ ngx_http_ssl_ja3_hash(ngx_http_request_t *r,
 
     v->len = 32;
     v->valid = 1;
-    v->no_cacheable = 1;
+    v->no_cacheable = 0;
     v->not_found = 0;
 
 #if (NGX_DEBUG)
@@ -119,11 +121,13 @@ ngx_http_ssl_ja3(ngx_http_request_t *r,
     ngx_str_t                      fp = ngx_null_string;
 
     if (r->connection == NULL) {
+        v->not_found = 1;
         return NGX_OK;
     }
 
     if (ngx_ssl_ja3(r->connection, r->pool, &ja3) == NGX_DECLINED) {
-        return NGX_ERROR;
+        v->not_found = 1;
+        return NGX_OK;
     }
 
     ngx_ssl_ja3_fp(r->pool, &ja3, &fp);
@@ -131,7 +135,7 @@ ngx_http_ssl_ja3(ngx_http_request_t *r,
     v->data = fp.data;
     v->len = fp.len;
     v->valid = 1;
-    v->no_cacheable = 1;
+    v->no_cacheable = 0;
     v->not_found = 0;
 
     return NGX_OK;
@@ -150,29 +154,27 @@ static ngx_http_variable_t  ngx_http_ssl_ja3_variables_list[] = {
         0, 0, 0
     },
 
+    ngx_http_null_variable
 };
 
 
 static ngx_int_t
 ngx_http_ssl_ja3_init(ngx_conf_t *cf)
 {
+    ngx_http_variable_t        *var;
+    ngx_http_variable_t        *v;
 
-    ngx_http_variable_t          *v;
-    size_t                        l = 0;
-    size_t                        vars_len;
-
-    vars_len = (sizeof(ngx_http_ssl_ja3_variables_list) /
-            sizeof(ngx_http_ssl_ja3_variables_list[0]));
-
-    /* Register variables */
-    for (l = 0; l < vars_len ; ++l) {
-        v = ngx_http_add_variable(cf,
-                &ngx_http_ssl_ja3_variables_list[l].name,
-                ngx_http_ssl_ja3_variables_list[l].flags);
-        if (v == NULL) {
-            continue;
+    /* Copy only the handler and data: overwriting the whole
+     * ngx_http_variable_t clobbers the name and index the core
+     * assigned, corrupting the variable table. */
+    for (v = ngx_http_ssl_ja3_variables_list; v->name.len; v++) {
+        var = ngx_http_add_variable(cf, &v->name, v->flags);
+        if (var == NULL) {
+            return NGX_ERROR;
         }
-        *v = ngx_http_ssl_ja3_variables_list[l];
+
+        var->get_handler = v->get_handler;
+        var->data = v->data;
     }
 
     return NGX_OK;

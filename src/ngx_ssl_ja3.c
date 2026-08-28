@@ -47,8 +47,11 @@ static const unsigned short GREASE[] = {
 };
 
 
+/* RFC 8701 GREASE values are reserved in the cipher_suites, extensions,
+ * and supported_groups (curves) registries alike -- the same 0x?a?a set
+ * applies in all three contexts. One predicate covers every callsite. */
 static int
-ngx_ssl_ja3_is_ext_greased(int id)
+ngx_ssl_ja3_is_greased(int id)
 {
     size_t i;
     for (i = 0; i < (sizeof(GREASE) / sizeof(GREASE[0])); ++i) {
@@ -59,71 +62,6 @@ ngx_ssl_ja3_is_ext_greased(int id)
     return 0;
 }
 
-
-static const int nid_list[] = {
-    NID_sect163k1,        /* sect163k1 (1) */
-    NID_sect163r1,        /* sect163r1 (2) */
-    NID_sect163r2,        /* sect163r2 (3) */
-    NID_sect193r1,        /* sect193r1 (4) */
-    NID_sect193r2,        /* sect193r2 (5) */
-    NID_sect233k1,        /* sect233k1 (6) */
-    NID_sect233r1,        /* sect233r1 (7) */
-    NID_sect239k1,        /* sect239k1 (8) */
-    NID_sect283k1,        /* sect283k1 (9) */
-    NID_sect283r1,        /* sect283r1 (10) */
-    NID_sect409k1,        /* sect409k1 (11) */
-    NID_sect409r1,        /* sect409r1 (12) */
-    NID_sect571k1,        /* sect571k1 (13) */
-    NID_sect571r1,        /* sect571r1 (14) */
-    NID_secp160k1,        /* secp160k1 (15) */
-    NID_secp160r1,        /* secp160r1 (16) */
-    NID_secp160r2,        /* secp160r2 (17) */
-    NID_secp192k1,        /* secp192k1 (18) */
-    NID_X9_62_prime192v1, /* secp192r1 (19) */
-    NID_secp224k1,        /* secp224k1 (20) */
-    NID_secp224r1,        /* secp224r1 (21) */
-    NID_secp256k1,        /* secp256k1 (22) */
-    NID_X9_62_prime256v1, /* secp256r1 (23) */
-    NID_secp384r1,        /* secp384r1 (24) */
-    NID_secp521r1,        /* secp521r1 (25) */
-    NID_brainpoolP256r1,  /* brainpoolP256r1 (26) */
-    NID_brainpoolP384r1,  /* brainpoolP384r1 (27) */
-    NID_brainpoolP512r1,  /* brainpool512r1 (28) */
-    NID_X25519,           /* X25519 (29) */
-    NID_X448,             /* X448 (30) */
-};
-
-
-static unsigned short
-ngx_ssl_ja3_nid_to_cid(int nid)
-{
-    unsigned char i;
-    unsigned char sz = (sizeof(nid_list) / sizeof(nid_list[0]));
-
-    for (i = 0; i < sz; i++) {
-        if (nid == nid_list[i]) {
-            return i+1;
-        }
-    }
-
-    if (nid == NID_ffdhe2048) {
-        return 0x100;
-    }
-    if (nid == NID_ffdhe3072) {
-        return 0x101;
-    }
-    if (nid == NID_ffdhe4096) {
-        return 0x102;
-    }
-    if (nid == NID_ffdhe6144) {
-        return 0x103;
-    }
-    if (nid == NID_ffdhe8192) {
-        return 0x104;
-    }
-
-    return nid;
-}
 
 static size_t
 ngx_ssj_ja3_num_digits(unsigned int n)
@@ -344,7 +282,10 @@ ngx_ssl_ja3(ngx_connection_t *c, ngx_pool_t *pool, ngx_ssl_ja3_t *ja3) {
         return NGX_DECLINED;
     }
 
-    if (! c->ssl->handshaked) {
+    /* A 0-RTT request is processed before SSL_is_init_finished() sets
+     * handshaked; the ClientHello callback has already stashed the
+     * fingerprint data by then, so accept either. */
+    if (! c->ssl->handshaked && ! c->ssl->fingerprints_collected) {
         return NGX_DECLINED;
     }
 
@@ -353,8 +294,10 @@ ngx_ssl_ja3(ngx_connection_t *c, ngx_pool_t *pool, ngx_ssl_ja3_t *ja3) {
         return NGX_DECLINED;
     }
 
-    /* SSLVersion*/
-    ja3->version = SSL_version(ssl);
+    /* JA3 wants the ClientHello legacy_version; SSL_version() returns the
+     * negotiated version, which diverges on TLS 1.3 (772 vs the 771 every
+     * reference implementation reports). */
+    ja3->version = SSL_client_version(ssl);
 
     /* Cipher suites */
     ja3->ciphers = NULL;
@@ -362,30 +305,34 @@ ngx_ssl_ja3(ngx_connection_t *c, ngx_pool_t *pool, ngx_ssl_ja3_t *ja3) {
 
     if (c->ssl->ciphers && c->ssl->ciphers_sz) {
         len = c->ssl->ciphers_sz * sizeof(unsigned short);
-        ja3->ciphers = ngx_pnalloc(pool, len);
+        ja3->ciphers = ngx_palloc(pool, len);
         if (ja3->ciphers == NULL) {
             return NGX_DECLINED;
         }
-        /* Filter out GREASE extensions */
+        /* Filter out GREASE ciphers */
         for (i = 0; i < c->ssl->ciphers_sz; ++i) {
             us = ntohs(c->ssl->ciphers[i]);
-            if (! ngx_ssl_ja3_is_ext_greased(us)) {
+            if (! ngx_ssl_ja3_is_greased(us)) {
                 ja3->ciphers[ja3->ciphers_sz++] = us;
             }
         }
     }
 
-    /* Extensions */
+    /* Extensions: parsed from the raw ClientHello bytes by the
+     * msg_callback in the core patch, in wire order, every codepoint
+     * included -- SSL_client_hello_get1_extensions_present() would drop
+     * extensions OpenSSL does not recognize.
+     * https://github.com/openssl/openssl/issues/27580 */
     ja3->extensions = NULL;
     ja3->extensions_sz = 0;
     if (c->ssl->extensions_size && c->ssl->extensions) {
-        len = c->ssl->extensions_size * sizeof(int);
-        ja3->extensions = ngx_pnalloc(pool, len);
+        len = c->ssl->extensions_size * sizeof(*ja3->extensions);
+        ja3->extensions = ngx_palloc(pool, len);
         if (ja3->extensions == NULL) {
             return NGX_DECLINED;
         }
         for (i = 0; i < c->ssl->extensions_size; ++i) {
-            if (! ngx_ssl_ja3_is_ext_greased(c->ssl->extensions[i])) {
+            if (! ngx_ssl_ja3_is_greased(c->ssl->extensions[i])) {
                 ja3->extensions[ja3->extensions_sz++] = c->ssl->extensions[i];
             }
         }
@@ -394,19 +341,20 @@ ngx_ssl_ja3(ngx_connection_t *c, ngx_pool_t *pool, ngx_ssl_ja3_t *ja3) {
 #endif
     }
 
-    /* Elliptic curve points */
-    ja3->curves = c->ssl->curves;
+    /* Elliptic curve points: raw supported_groups wire IDs, captured in the
+     * ClientHello callback -- no NID round-trip, no mapping table. */
+    ja3->curves = NULL;
     ja3->curves_sz = 0;
     if (c->ssl->curves && c->ssl->curves_sz) {
-        len = c->ssl->curves_sz * sizeof(int);
-        ja3->curves = ngx_pnalloc(pool, len);
+        len = c->ssl->curves_sz * sizeof(*ja3->curves);
+        ja3->curves = ngx_palloc(pool, len);
         if (ja3->curves == NULL) {
             return NGX_DECLINED;
         }
         for (i = 0; i < c->ssl->curves_sz; i++) {
             us = ntohs(c->ssl->curves[i]);
-            if (! ngx_ssl_ja3_is_ext_greased(us)) {
-                ja3->curves[ja3->curves_sz++] = ngx_ssl_ja3_nid_to_cid(c->ssl->curves[i]);
+            if (! ngx_ssl_ja3_is_greased(us)) {
+                ja3->curves[ja3->curves_sz++] = us;
             }
         }
     }

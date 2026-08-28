@@ -48,6 +48,7 @@ typedef struct {
 
     size_t          point_formats_sz;
     unsigned char  *point_formats;
+    unsigned        fingerprints_collected:1;
 } ngx_ssl_connection_t;
 
 typedef struct ngx_connection_s ngx_connection_t;
@@ -80,6 +81,13 @@ ngx_pnalloc(ngx_pool_t *pool, size_t size)
         ngx_pnalloc_fail_next = 0;
         return NULL;
     }
+    return malloc(size);
+}
+
+static inline void *
+ngx_palloc(ngx_pool_t *pool, size_t size)
+{
+    (void)pool;
     return malloc(size);
 }
 
