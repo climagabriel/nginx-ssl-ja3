@@ -33,7 +33,7 @@ plan(skip_all => 'IO::Socket::SSL not installed') if $@;
 eval { IO::Socket::SSL::SSL_VERIFY_NONE(); };
 plan(skip_all => 'IO::Socket::SSL too old') if $@;
 
-my $t = Test::Nginx->new()->has_daemon('openssl')->plan(11);
+my $t = Test::Nginx->new()->has_daemon('openssl')->plan(12);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -205,6 +205,16 @@ sub body {
     my $h1 = body(http_get_via_ssl('/ja3hash', %opts));
     my $h2 = body(http_get_via_ssl('/ja3hash', %opts));
     is($h1, $h2, 'ja3hash: repeatable under identical TLS 1.2 / AES128-SHA settings');
+}
+
+# Test 10: TLS 1.3 fingerprint reports the ClientHello legacy_version (771),
+# not the negotiated version (772) -- JA3 is defined over the ClientHello.
+{
+    my $fp = body(http_get_via_ssl('/ja3', SSL_version => 'TLSv1_3'));
+    SKIP: {
+        skip 'TLS 1.3 not supported by client', 1 if $fp eq '';
+        like($fp, qr/^771,/, 'ja3: TLS 1.3 version field is legacy_version 771');
+    }
 }
 
 ###############################################################################

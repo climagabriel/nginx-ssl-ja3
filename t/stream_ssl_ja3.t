@@ -36,7 +36,7 @@ plan(skip_all => 'IO::Socket::SSL too old') if $@;
 my $t = Test::Nginx->new()
     ->has_daemon('openssl')
     ->has(qw/stream stream_ssl/)
-    ->plan(10);
+    ->plan(11);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -172,6 +172,16 @@ sub ssl_stream_get {
     like($h1 // '', qr/^[0-9a-f]{32}$/, 'stream: AES128-SHA hash is valid');
     like($h2 // '', qr/^[0-9a-f]{32}$/, 'stream: AES256-SHA256 hash is valid');
     isnt($h1 // 'x', $h2 // 'y', 'stream: different cipher list gives different hash');
+}
+
+# Test 8: TLS 1.3 fingerprint reports the ClientHello legacy_version (771),
+# not the negotiated version (772) -- JA3 is defined over the ClientHello.
+{
+    my ($fp) = (ssl_stream_get(SSL_version => 'TLSv1_3') =~ /^([^|]*)\|/);
+    SKIP: {
+        skip 'TLS 1.3 not supported by client', 1 if !defined $fp || $fp eq '';
+        like($fp, qr/^771,/, 'stream_ssl_ja3: TLS 1.3 version is legacy_version 771');
+    }
 }
 
 ###############################################################################
