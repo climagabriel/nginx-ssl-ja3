@@ -36,7 +36,7 @@ plan(skip_all => 'IO::Socket::SSL too old') if $@;
 my $t = Test::Nginx->new()
     ->has_daemon('openssl')
     ->has(qw/stream stream_ssl/)
-    ->plan(11);
+    ->plan(12);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -129,6 +129,14 @@ sub ssl_stream_get {
     my ($fp) = $r =~ /^([^|]+)\|/;
     like($fp // '', qr/^\d+,[0-9-]*,[0-9-]*,[0-9-]*,[0-9-]*$/,
          'stream_ssl_ja3: format matches spec');
+}
+
+# Extensions must be populated (see the http test of the same name).
+{
+    my $r = ssl_stream_get();
+    my ($fp) = $r =~ /^([^|]+)\|/;
+    like($fp // '', qr/^\d+,[0-9-]*,\d[0-9-]*,/,
+         'stream_ssl_ja3: extensions field is non-empty');
 }
 
 # Test 4: version field is a known TLS version

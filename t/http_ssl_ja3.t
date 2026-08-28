@@ -33,7 +33,7 @@ plan(skip_all => 'IO::Socket::SSL not installed') if $@;
 eval { IO::Socket::SSL::SSL_VERIFY_NONE(); };
 plan(skip_all => 'IO::Socket::SSL too old') if $@;
 
-my $t = Test::Nginx->new()->has_daemon('openssl')->plan(12);
+my $t = Test::Nginx->new()->has_daemon('openssl')->plan(13);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -139,6 +139,15 @@ sub body {
     my $r = http_get_via_ssl('/ja3');
     like(body($r), qr/^\d+,[0-9-]*,[0-9-]*,[0-9-]*,[0-9-]*$/,
          'ja3: raw fingerprint format matches spec');
+}
+
+# The extensions field must be populated: every real ClientHello carries
+# extensions, and an empty field here means the msg_callback collection
+# silently failed (regression seen with SSL_CTX-level registration).
+{
+    my $r = http_get_via_ssl('/ja3');
+    like(body($r), qr/^\d+,[0-9-]*,\d[0-9-]*,/,
+         'ja3: extensions field is non-empty');
 }
 
 # Test 3: raw fingerprint starts with a valid TLS version number

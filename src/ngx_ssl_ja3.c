@@ -315,11 +315,10 @@ ngx_ssl_ja3(ngx_connection_t *c, ngx_pool_t *pool, ngx_ssl_ja3_t *ja3) {
         }
     }
 
-    /* Extensions.
-     *
-     * Known limitation: SSL_client_hello_get1_extensions_present() returns
-     * only extensions OpenSSL recognizes; GREASE and unknown extension IDs
-     * are omitted (harmless for GREASE, which JA3 filters anyway).
+    /* Extensions: parsed from the raw ClientHello bytes by the
+     * msg_callback in the core patch, in wire order, every codepoint
+     * included -- SSL_client_hello_get1_extensions_present() would drop
+     * extensions OpenSSL does not recognize.
      * https://github.com/openssl/openssl/issues/27580 */
     ja3->extensions = NULL;
     ja3->extensions_sz = 0;
