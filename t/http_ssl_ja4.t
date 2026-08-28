@@ -34,7 +34,7 @@ plan(skip_all => 'IO::Socket::SSL not installed') if $@;
 eval { IO::Socket::SSL::SSL_VERIFY_NONE(); };
 plan(skip_all => 'IO::Socket::SSL too old') if $@;
 
-my $t = Test::Nginx->new()->has_daemon('openssl')->plan(11);
+my $t = Test::Nginx->new()->has_daemon('openssl')->plan(12);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -169,14 +169,21 @@ sub ssl_get_ja4 {
     ok(defined $ne && $ne > 0, 'ja4: extension count > 0');
 }
 
-# Test 10: fingerprint is consistent across two identical connections
+# Test 10: offering ALPN h2 shows up as 'h2' in the ALPN field
+{
+    my $fp = ssl_get_ja4(SSL_alpn_protocols => ['h2', 'http/1.1']);
+    my ($alpn) = $fp =~ /^t[0-9s]{2}[di]\d{2}\d{2}([a-z0-9]{2})_/;
+    is($alpn, 'h2', 'ja4: ALPN h2 encoded as h2');
+}
+
+# Test 11: fingerprint is consistent across two identical connections
 {
     my $fp1 = ssl_get_ja4();
     my $fp2 = ssl_get_ja4();
     is($fp1, $fp2, 'ja4: same settings produce same fingerprint');
 }
 
-# Test 11: different TLS versions produce different fingerprints
+# Test 12: different TLS versions produce different fingerprints
 {
     my $fp13 = ssl_get_ja4();
     my $fp12 = ssl_get_ja4(SSL_cipher_list => 'AES128-SHA', SSL_version => 'TLSv1_2');

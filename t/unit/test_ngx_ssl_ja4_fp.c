@@ -53,7 +53,7 @@ static ngx_pool_t *pool(void) { return &g_pool; }
  * Helpers
  * ---------------------------------------------------------------------- */
 
-/* Check that all characters in ptr[0..n-1] are lowercase hex or '_' or ','. */
+/* Check that all characters in ptr[0..n-1] are lowercase hex. */
 static int
 is_lowhex(const u_char *p, size_t n)
 {
@@ -68,34 +68,65 @@ is_lowhex(const u_char *p, size_t n)
 }
 
 /* -------------------------------------------------------------------------
- * ngx_ssl_ja4_version_str — all known TLS versions
+ * ngx_ssl_ja4_version_code — supported_versions wins, legacy fallback
  * ---------------------------------------------------------------------- */
 
 static void
-test_ja4_version_str(void)
+test_ja4_version_code(void)
 {
-    char out[2];
+    u_char out[2];
+    ngx_ssl_ja4_t ja4;
+    unsigned short sv[3];
 
-    ngx_ssl_ja4_version_str(0x0304, out);
-    check(out[0]=='1' && out[1]=='3', "ver 0x0304 -> '13'");
+    /* legacy fallback for every known version, extension absent */
+    static const struct { unsigned short v; char c0, c1; } legacy[] = {
+        { 0x0304, '1', '3' }, { 0x0303, '1', '2' }, { 0x0302, '1', '1' },
+        { 0x0301, '1', '0' }, { 0x0300, 's', '3' }, { 0x0002, 's', '2' },
+        { 0x0000, '0', '0' },
+    };
+    char name[64];
+    size_t i;
 
-    ngx_ssl_ja4_version_str(0x0303, out);
-    check(out[0]=='1' && out[1]=='2', "ver 0x0303 -> '12'");
+    for (i = 0; i < sizeof(legacy)/sizeof(legacy[0]); i++) {
+        memset(&ja4, 0, sizeof(ja4));
+        ja4.version = legacy[i].v;
+        ngx_ssl_ja4_version_code('t', &ja4, out);
+        snprintf(name, sizeof(name), "legacy 0x%04x -> '%c%c'",
+                 legacy[i].v, legacy[i].c0, legacy[i].c1);
+        check(out[0] == legacy[i].c0 && out[1] == legacy[i].c1, name);
+    }
 
-    ngx_ssl_ja4_version_str(0x0302, out);
-    check(out[0]=='1' && out[1]=='1', "ver 0x0302 -> '11'");
+    /* highest supported_versions entry wins over legacy version */
+    memset(&ja4, 0, sizeof(ja4));
+    ja4.version = 0x0303;               /* TLS 1.3 CHs carry legacy 1.2 */
+    sv[0] = 0x0304;
+    sv[1] = 0x0303;
+    ja4.supported_versions = sv;
+    ja4.supported_versions_sz = 2;
+    ngx_ssl_ja4_version_code('t', &ja4, out);
+    check(out[0] == '1' && out[1] == '3',
+          "supported_versions [0304,0303] beats legacy 0x0303 -> '13'");
 
-    ngx_ssl_ja4_version_str(0x0301, out);
-    check(out[0]=='1' && out[1]=='0', "ver 0x0301 -> '10'");
+    /* order in the list must not matter */
+    sv[0] = 0x0303;
+    sv[1] = 0x0304;
+    ngx_ssl_ja4_version_code('t', &ja4, out);
+    check(out[0] == '1' && out[1] == '3',
+          "supported_versions [0303,0304] -> '13' (highest, not first)");
 
-    ngx_ssl_ja4_version_str(0x0300, out);
-    check(out[0]=='s' && out[1]=='3', "ver 0x0300 -> 's3'");
+    /* unknown-only supported_versions falls back to legacy */
+    sv[0] = 0x7f1c;                     /* draft version */
+    ja4.supported_versions_sz = 1;
+    ja4.version = 0x0303;
+    ngx_ssl_ja4_version_code('t', &ja4, out);
+    check(out[0] == '1' && out[1] == '2',
+          "unknown-only supported_versions falls back to legacy '12'");
 
-    ngx_ssl_ja4_version_str(0x0002, out);
-    check(out[0]=='s' && out[1]=='2', "ver 0x0002 -> 's2'");
-
-    ngx_ssl_ja4_version_str(0x0000, out);
-    check(out[0]=='0' && out[1]=='0', "ver 0x0000 -> '00' (unknown)");
+    /* QUIC transport forces '13' regardless of everything else */
+    memset(&ja4, 0, sizeof(ja4));
+    ja4.version = 0x0301;
+    ngx_ssl_ja4_version_code('q', &ja4, out);
+    check(out[0] == '1' && out[1] == '3', "transport 'q' forces '13'");
 }
 
 /* -------------------------------------------------------------------------
@@ -136,7 +167,6 @@ test_ja4_null_guards(void)
     ngx_ssl_ja4_t ja4;
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
 
     ngx_ssl_ja4_fp(NULL, &ja4, &out);
     check(out.data == NULL, "null pool: out.data unchanged");
@@ -149,18 +179,20 @@ test_ja4_null_guards(void)
 }
 
 /* -------------------------------------------------------------------------
- * ngx_ssl_ja4_fp — structure: length and separators
+ * ngx_ssl_ja4_fp — structure: length, separators, SNI char
  * ---------------------------------------------------------------------- */
 
 static void
 test_ja4_fp_structure(void)
 {
+    unsigned short exts[] = {0x0000, 0x002b};   /* SNI present */
     ngx_ssl_ja4_t ja4;
     ngx_str_t fp = {0, NULL};
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
+    ja4.extensions = exts;
+    ja4.extensions_sz = 2;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
 
@@ -170,14 +202,24 @@ test_ja4_fp_structure(void)
           "JA4 fp.data != NULL");
     if (fp.data == NULL) return;
 
-    check(fp.data[0] == 't',        "fp[0] == 't' (TLS)");
+    check(fp.data[0] == 't',        "fp[0] == 't' (TLS; zero transport defaults)");
     check(fp.data[1] == '1',        "fp[1] == '1' (ver hi)");
     check(fp.data[2] == '3',        "fp[2] == '3' (ver lo, TLS 1.3)");
-    check(fp.data[3] == 'd',        "fp[3] == 'd' (SNI present)");
+    check(fp.data[3] == 'd',        "fp[3] == 'd' (SNI ext 0x0000 present)");
     check(fp.data[10] == '_',       "fp[10] == '_' (first separator)");
     check(fp.data[23] == '_',       "fp[23] == '_' (second separator)");
     check(is_lowhex(fp.data + 11, 12), "cipher hash is 12 lowercase hex chars");
     check(is_lowhex(fp.data + 24, 12), "ext hash is 12 lowercase hex chars");
+
+    /* explicit 'q' transport survives */
+    ja4.transport = 'q';
+    ngx_str_t fpq = {0, NULL};
+    ngx_ssl_ja4_fp(pool(), &ja4, &fpq);
+    check(fpq.data != NULL, "QUIC fp allocated");
+    if (fpq.data != NULL) {
+        check(fpq.data[0] == 'q' && fpq.data[1] == '1' && fpq.data[2] == '3',
+              "transport 'q' -> fp starts 'q13'");
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -187,23 +229,25 @@ test_ja4_fp_structure(void)
 static void
 test_ja4_no_sni(void)
 {
+    unsigned short exts[] = {0x002b};   /* no 0x0000 */
     ngx_ssl_ja4_t ja4;
     ngx_str_t fp = {0, NULL};
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0303;
-    ja4.sni = 'i';
+    ja4.extensions = exts;
+    ja4.extensions_sz = 1;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "no-SNI: fp allocated"); return; }
 
-    check(fp.data[3] == 'i', "fp[3] == 'i' (no SNI)");
+    check(fp.data[3] == 'i', "fp[3] == 'i' (no SNI extension)");
     check(fp.data[1] == '1' && fp.data[2] == '2',
           "TLS 1.2 version encoded as '12'");
 }
 
 /* -------------------------------------------------------------------------
- * ngx_ssl_ja4_fp — ALPN encoding
+ * ngx_ssl_ja4_fp — ALPN encoding per spec
  * ---------------------------------------------------------------------- */
 
 static void
@@ -214,25 +258,41 @@ test_ja4_alpn(void)
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
-    ja4.alpn[0] = 'h';
-    ja4.alpn[1] = '2';
+    ja4.alpn_first.data = (u_char *) "h2";
+    ja4.alpn_first.len = 2;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "ALPN: fp allocated"); return; }
-
     check(fp.data[8] == 'h' && fp.data[9] == '2',
           "ALPN 'h2' encoded as 'h2'");
 
-    /* No ALPN (zero bytes) */
-    ngx_ssl_ja4_t ja4b = ja4;
-    ja4b.alpn[0] = 0;
-    ja4b.alpn[1] = 0;
+    /* first + last char of a longer protocol */
+    ja4.alpn_first.data = (u_char *) "http/1.1";
+    ja4.alpn_first.len = 8;
     ngx_str_t fp2 = {0, NULL};
-    ngx_ssl_ja4_fp(pool(), &ja4b, &fp2);
-    if (fp2.data == NULL) { check(0, "no-ALPN: fp allocated"); return; }
-    check(fp2.data[8] == '0' && fp2.data[9] == '0',
-          "no ALPN encoded as '00'");
+    ngx_ssl_ja4_fp(pool(), &ja4, &fp2);
+    if (fp2.data == NULL) { check(0, "ALPN http/1.1: fp allocated"); return; }
+    check(fp2.data[8] == 'h' && fp2.data[9] == '1',
+          "ALPN 'http/1.1' encoded as 'h1' (first+last char)");
+
+    /* non-alphanumeric first/last byte: hex nibbles per spec */
+    static u_char raw[] = { 0xab, 0xcd };
+    ja4.alpn_first.data = raw;
+    ja4.alpn_first.len = 2;
+    ngx_str_t fp3 = {0, NULL};
+    ngx_ssl_ja4_fp(pool(), &ja4, &fp3);
+    if (fp3.data == NULL) { check(0, "ALPN non-alnum: fp allocated"); return; }
+    check(fp3.data[8] == 'a' && fp3.data[9] == 'd',
+          "non-alnum ALPN 0xab..0xcd encoded as 'ad' (hi nibble + lo nibble)");
+
+    /* absent ALPN */
+    ja4.alpn_first.data = NULL;
+    ja4.alpn_first.len = 0;
+    ngx_str_t fp4 = {0, NULL};
+    ngx_ssl_ja4_fp(pool(), &ja4, &fp4);
+    if (fp4.data == NULL) { check(0, "no-ALPN: fp allocated"); return; }
+    check(fp4.data[8] == '0' && fp4.data[9] == '0',
+          "absent ALPN encoded as '00'");
 }
 
 /* -------------------------------------------------------------------------
@@ -242,19 +302,15 @@ test_ja4_alpn(void)
 static void
 test_ja4_cipher_count(void)
 {
-    unsigned short ciphers[] = {
-        0x1301, 0x1302, 0x1303,
-        0x0a0a,  /* GREASE — should be excluded by ngx_ssl_ja4() but counted here */
-    };
+    unsigned short ciphers[] = { 0x1301, 0x1302, 0x1303 };
     ngx_ssl_ja4_t ja4;
     ngx_str_t fp = {0, NULL};
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
-    /* simulate post-ngx_ssl_ja4() result: ciphers are already GREASE-filtered */
+    /* post-ngx_ssl_ja4() state: ciphers are already GREASE-filtered */
     ja4.ciphers = ciphers;
-    ja4.ciphers_sz = 3;  /* 3 non-GREASE */
+    ja4.ciphers_sz = 3;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "cipher count: fp allocated"); return; }
@@ -262,13 +318,24 @@ test_ja4_cipher_count(void)
     check(fp.data[4] == '0' && fp.data[5] == '3',
           "3 ciphers encoded as '03'");
 
-    /* Test count clamping at 99 */
-    ja4.ciphers_sz = 100;
-    ngx_str_t fp2 = {0, NULL};
-    ngx_ssl_ja4_fp(pool(), &ja4, &fp2);
-    if (fp2.data) {
-        check(fp2.data[4] == '9' && fp2.data[5] == '9',
-              "count > 99 clamped to '99'");
+    /* count clamps at 99 */
+    {
+        unsigned short many_exts[120];
+        int i;
+        for (i = 0; i < 120; i++) {
+            many_exts[i] = (unsigned short) (0x0100 + i);
+        }
+        ja4.extensions = many_exts;
+        ja4.extensions_sz = 120;
+        ngx_str_t fp2 = {0, NULL};
+        ngx_ssl_ja4_fp(pool(), &ja4, &fp2);
+        check(fp2.data != NULL, "clamp fp allocated");
+        if (fp2.data != NULL) {
+            check(fp2.data[6] == '9' && fp2.data[7] == '9',
+                  "ext count > 99 clamped to '99'");
+        }
+        ja4.extensions = NULL;
+        ja4.extensions_sz = 0;
     }
 }
 
@@ -289,7 +356,6 @@ test_ja4_cipher_hash_golden(void)
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
     ja4.ciphers = ciphers;
     ja4.ciphers_sz = 3;
 
@@ -302,30 +368,24 @@ test_ja4_cipher_hash_golden(void)
 }
 
 /* -------------------------------------------------------------------------
- * ngx_ssl_ja4_fp — cipher hash: GREASE filtered before sort
- *
- * A GREASE cipher must not appear in the sorted list.
+ * ngx_ssl_ja4_fp — cipher hash sorts internally
  * ---------------------------------------------------------------------- */
 
 static void
-test_ja4_cipher_hash_grease_filtered(void)
+test_ja4_cipher_hash_sorted(void)
 {
-    /* After ngx_ssl_ja4() filtering, ciphers only contain non-GREASE.
-     * Test that the cipher hash sorts them regardless of input order. */
     unsigned short ciphers_unsorted[] = {0x1303, 0x1301, 0x1302};
     ngx_ssl_ja4_t ja4;
     ngx_str_t fp = {0, NULL};
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
     ja4.ciphers = ciphers_unsorted;
     ja4.ciphers_sz = 3;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "sorted cipher hash: fp allocated"); return; }
 
-    /* Same hash as sorted [1301,1302,1303] — the function sorts internally */
     check(memcmp(fp.data + 11, "55b375c5d22e", 12) == 0,
           "cipher hash same regardless of input order (sorted internally)");
 }
@@ -342,7 +402,6 @@ test_ja4_empty_cipher_hash(void)
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'i';
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "empty cipher: fp allocated"); return; }
@@ -352,9 +411,10 @@ test_ja4_empty_cipher_hash(void)
 }
 
 /* -------------------------------------------------------------------------
- * ngx_ssl_ja4_fp — ext+sigalg hash: empty case
+ * ngx_ssl_ja4_fp — JA4_c: empty and SNI/ALPN-only cases
  *
- * no extensions, no sigalgs → hash of "_" = "d2e2adf7177b"
+ * Per spec, an empty filtered extension list yields the literal
+ * "000000000000", not a hash — and no '_' is involved.
  * ---------------------------------------------------------------------- */
 
 static void
@@ -365,22 +425,13 @@ test_ja4_empty_ext_hash(void)
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'i';
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "empty ext: fp allocated"); return; }
 
-    /* ext_sigalg_hash input is "_" (empty ext list + "_" + empty sigalgs)
-     * SHA-256("_")[:12] = "d2e2adf7177b" */
-    check(memcmp(fp.data + 24, "d2e2adf7177b", 11) == 0,
-          "empty ext+sigalg hash is SHA-256('_')[:12]");
+    check(memcmp(fp.data + 24, "000000000000", 12) == 0,
+          "empty ext list -> JA4_c is literal '000000000000'");
 }
-
-/* -------------------------------------------------------------------------
- * ngx_ssl_ja4_fp — ext hash: SNI and ALPN excluded from sorted list
- *
- * extensions: [0x0000 (SNI), 0x0010 (ALPN)] → excluded → hash of "_"
- * ---------------------------------------------------------------------- */
 
 static void
 test_ja4_ext_sni_alpn_excluded(void)
@@ -391,18 +442,52 @@ test_ja4_ext_sni_alpn_excluded(void)
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
-    ja4.alpn[0] = 'h';
-    ja4.alpn[1] = '2';
+    ja4.alpn_first.data = (u_char *) "h2";
+    ja4.alpn_first.len = 2;
     ja4.extensions = exts;
     ja4.extensions_sz = 2;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "SNI/ALPN excl: fp allocated"); return; }
 
-    /* Both SNI and ALPN are excluded from ext hash → same as empty ext hash */
-    check(memcmp(fp.data + 24, "d2e2adf7177b", 11) == 0,
-          "SNI(0000)+ALPN(0010) excluded from ext hash → hash of '_'");
+    check(memcmp(fp.data + 24, "000000000000", 12) == 0,
+          "SNI(0000)+ALPN(0010) excluded -> JA4_c '000000000000'");
+}
+
+/* -------------------------------------------------------------------------
+ * ngx_ssl_ja4_fp — JA4_c golden vectors
+ *
+ * exts [0x0033, 0x002b] sort to "002b,0033":
+ *   no sig_algs:            SHA-256("002b,0033")[:12]           = "a56c5b993250"
+ *   sig_algs [0403,0804]:   SHA-256("002b,0033_0403,0804")[:12] = "10277c4cc713"
+ * The '_' appears ONLY when sig_algs are present (FoxIO spec).
+ * ---------------------------------------------------------------------- */
+
+static void
+test_ja4_ext_hash_golden(void)
+{
+    unsigned short exts[] = {0x0033, 0x002b};   /* unsorted on purpose */
+    unsigned short sigs[] = {0x0403, 0x0804};
+    ngx_ssl_ja4_t ja4;
+    ngx_str_t fp = {0, NULL};
+
+    memset(&ja4, 0, sizeof(ja4));
+    ja4.version = 0x0304;
+    ja4.extensions = exts;
+    ja4.extensions_sz = 2;
+
+    ngx_ssl_ja4_fp(pool(), &ja4, &fp);
+    if (fp.data == NULL) { check(0, "ext hash golden: fp allocated"); return; }
+    check(memcmp(fp.data + 24, "a56c5b993250", 12) == 0,
+          "JA4_c no sig_algs: sorted '002b,0033', NO trailing '_'");
+
+    ja4.sig_algs = sigs;
+    ja4.sig_algs_sz = 2;
+    ngx_str_t fp2 = {0, NULL};
+    ngx_ssl_ja4_fp(pool(), &ja4, &fp2);
+    if (fp2.data == NULL) { check(0, "ext+sig golden: fp allocated"); return; }
+    check(memcmp(fp2.data + 24, "10277c4cc713", 12) == 0,
+          "JA4_c with sig_algs: '002b,0033_0403,0804' (CH order kept)");
 }
 
 /* -------------------------------------------------------------------------
@@ -412,15 +497,14 @@ test_ja4_ext_sni_alpn_excluded(void)
 static void
 test_ja4_ext_count_includes_sni_alpn(void)
 {
-    unsigned short exts[] = {0x0000, 0x0010, 0x002b};  /* SNI, ALPN, supported_versions */
+    unsigned short exts[] = {0x0000, 0x0010, 0x002b};
     ngx_ssl_ja4_t ja4;
     ngx_str_t fp = {0, NULL};
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
     ja4.extensions = exts;
-    ja4.extensions_sz = 3;  /* all 3 count toward nexts */
+    ja4.extensions_sz = 3;
 
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
     if (fp.data == NULL) { check(0, "ext count: fp allocated"); return; }
@@ -430,22 +514,117 @@ test_ja4_ext_count_includes_sni_alpn(void)
 }
 
 /* -------------------------------------------------------------------------
+ * ngx_ssl_ja4 — populate: GREASE filtering and byte-order conversion
+ *
+ * Uses a real (unconnected) SSL object; only SSL_client_version() is
+ * called on it, and the version field is not asserted here.
+ * ---------------------------------------------------------------------- */
+
+static void
+test_ja4_populate_grease_and_order(void)
+{
+    SSL_CTX *ctx;
+    SSL *ssl;
+    ngx_ssl_connection_t sslc;
+    ngx_connection_t conn;
+    ngx_ssl_ja4_t ja4;
+
+    /* network-order storage, as the patched nginx collects it */
+    unsigned short ciphers_net[]  = { htons(0x0a0a), htons(0x1301),
+                                      htons(0x1302) };
+    unsigned short sv_net[]       = { htons(0x3a3a), htons(0x0304),
+                                      htons(0x0303) };
+    unsigned short sigs_net[]     = { htons(0x0403), htons(0xdada),
+                                      htons(0x0804) };
+    int ext_host[] = { 0x2a2a, 0x0000, 0x002b, 0x0010, 0xfafa };
+
+    ctx = SSL_CTX_new(TLS_method());
+    if (ctx == NULL) { check(0, "populate: SSL_CTX_new"); return; }
+    ssl = SSL_new(ctx);
+    if (ssl == NULL) { check(0, "populate: SSL_new"); SSL_CTX_free(ctx); return; }
+
+    memset(&sslc, 0, sizeof(sslc));
+    memset(&conn, 0, sizeof(conn));
+    sslc.connection = ssl;
+    sslc.handshaked = 1;
+    sslc.ciphers = ciphers_net;
+    sslc.ciphers_sz = 3;
+    sslc.supported_versions = sv_net;
+    sslc.supported_versions_sz = 3;
+    sslc.sig_algs = sigs_net;
+    sslc.sig_algs_sz = 3;
+    sslc.extensions = ext_host;
+    sslc.extensions_size = 5;
+    sslc.alpn_first.data = (u_char *) "h2";
+    sslc.alpn_first.len = 2;
+    conn.ssl = &sslc;
+    conn.pool = pool();
+
+    check(ngx_ssl_ja4(&conn, pool(), &ja4) == NGX_OK, "populate returns NGX_OK");
+
+    check(ja4.ciphers_sz == 2
+          && ja4.ciphers[0] == 0x1301 && ja4.ciphers[1] == 0x1302,
+          "ciphers: GREASE dropped, ntohs applied, order kept");
+    check(ja4.supported_versions_sz == 2
+          && ja4.supported_versions[0] == 0x0304
+          && ja4.supported_versions[1] == 0x0303,
+          "supported_versions: GREASE dropped, ntohs applied");
+    check(ja4.sig_algs_sz == 2
+          && ja4.sig_algs[0] == 0x0403 && ja4.sig_algs[1] == 0x0804,
+          "sig_algs: GREASE dropped, CH order kept");
+    check(ja4.extensions_sz == 3
+          && ja4.extensions[0] == 0x0000
+          && ja4.extensions[1] == 0x002b
+          && ja4.extensions[2] == 0x0010,
+          "extensions: GREASE dropped, wire order kept, no byte swap");
+    check(ja4.alpn_first.len == 2
+          && memcmp(ja4.alpn_first.data, "h2", 2) == 0,
+          "alpn_first carried through");
+    check(ja4.transport == 't', "transport defaults to 't'");
+
+    /* not handshaked -> NGX_DECLINED */
+    sslc.handshaked = 0;
+    check(ngx_ssl_ja4(&conn, pool(), &ja4) == NGX_DECLINED,
+          "populate declines before handshake completion");
+
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+}
+
+/* -------------------------------------------------------------------------
  * ngx_ssl_ja4_fp — OOM simulation
  * ---------------------------------------------------------------------- */
 
 static void
 test_ja4_oom(void)
 {
+    unsigned short ciphers[] = {0x1301, 0x1302};
+    unsigned short exts[] = {0x002b, 0x0033};
     ngx_ssl_ja4_t ja4;
     ngx_str_t fp = {0, NULL};
 
     memset(&ja4, 0, sizeof(ja4));
     ja4.version = 0x0304;
-    ja4.sni = 'd';
+    ja4.ciphers = ciphers;
+    ja4.ciphers_sz = 2;
+    ja4.extensions = exts;
+    ja4.extensions_sz = 2;
 
+    /* first alloc (inside JA4_b) fails: whole fingerprint must fail,
+     * never a fake "000000000000" hash */
     ngx_pnalloc_fail_next = 1;
     ngx_ssl_ja4_fp(pool(), &ja4, &fp);
-    check(fp.data == NULL && fp.len == 0, "OOM: fp.data NULL and len 0");
+    check(fp.data == NULL && fp.len == 0,
+          "OOM in JA4_b: fp.data NULL and len 0");
+
+    /* final fp alloc fails */
+    memset(&ja4, 0, sizeof(ja4));
+    ja4.version = 0x0304;
+    fp.data = NULL; fp.len = 0;
+    ngx_pnalloc_fail_next = 1;
+    ngx_ssl_ja4_fp(pool(), &ja4, &fp);
+    check(fp.data == NULL && fp.len == 0,
+          "OOM on fp buffer: fp.data NULL and len 0");
 }
 
 /* =========================================================================
@@ -702,8 +881,8 @@ main(void)
 {
     printf("=== ngx_ssl_ja4 / ngx_ssl_ja4s unit tests ===\n\n");
 
-    printf("-- Version string --\n");
-    test_ja4_version_str();
+    printf("-- Version code --\n");
+    test_ja4_version_code();
 
     printf("\n-- GREASE macro --\n");
     test_grease_macro();
@@ -725,13 +904,17 @@ main(void)
 
     printf("\n-- JA4 cipher hash (golden) --\n");
     test_ja4_cipher_hash_golden();
-    test_ja4_cipher_hash_grease_filtered();
+    test_ja4_cipher_hash_sorted();
     test_ja4_empty_cipher_hash();
 
-    printf("\n-- JA4 ext+sigalg hash --\n");
+    printf("\n-- JA4_c ext+sigalg hash --\n");
     test_ja4_empty_ext_hash();
     test_ja4_ext_sni_alpn_excluded();
+    test_ja4_ext_hash_golden();
     test_ja4_ext_count_includes_sni_alpn();
+
+    printf("\n-- JA4 populate --\n");
+    test_ja4_populate_grease_and_order();
 
     printf("\n-- JA4 OOM --\n");
     test_ja4_oom();

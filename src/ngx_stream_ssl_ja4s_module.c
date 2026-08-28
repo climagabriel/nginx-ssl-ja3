@@ -131,9 +131,10 @@ ngx_stream_ssl_ja4s_init(ngx_conf_t *cf)
                 &ngx_stream_ssl_ja4s_variables_list[l].name,
                 ngx_stream_ssl_ja4s_variables_list[l].flags);
         if (v == NULL) {
-            continue;
+            return NGX_ERROR;
         }
-        *v = ngx_stream_ssl_ja4s_variables_list[l];
+        v->get_handler = ngx_stream_ssl_ja4s_variables_list[l].get_handler;
+        v->data        = ngx_stream_ssl_ja4s_variables_list[l].data;
     }
 
     return NGX_OK;

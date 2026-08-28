@@ -50,11 +50,13 @@ typedef struct {
     unsigned char  *point_formats;
     unsigned        fingerprints_collected:1;
     /* JA4 fields */
-    unsigned short  ja4_version;
-    unsigned char   ja4_sni;
-    unsigned char   ja4_alpn[2];
-    size_t          ja4_sig_algs_sz;
-    unsigned short *ja4_sig_algs;
+    size_t          supported_versions_sz;
+    unsigned short *supported_versions;
+
+    ngx_str_t       alpn_first;
+
+    size_t          sig_algs_sz;
+    unsigned short *sig_algs;
 
     /* JA4S fields */
     unsigned short  ja4s_version;

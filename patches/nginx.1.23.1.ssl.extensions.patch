@@ -1,5 +1,5 @@
 diff --git a/src/event/ngx_event_openssl.c b/src/event/ngx_event_openssl.c
-index 7b0417e4f..d47e43c1b 100644
+index 7b0417e4f..6569ba80b 100644
 --- a/src/event/ngx_event_openssl.c
 +++ b/src/event/ngx_event_openssl.c
 @@ -1659,6 +1659,7 @@ ngx_ssl_create_connection(ngx_ssl_t *ssl, ngx_connection_t *c, ngx_uint_t flags)
@@ -10,7 +10,7 @@ index 7b0417e4f..d47e43c1b 100644
      }
  
      if (SSL_set_ex_data(sc->connection, ngx_ssl_connection_index, c) == 0) {
-@@ -1710,6 +1711,207 @@ ngx_ssl_set_session(ngx_connection_t *c, ngx_ssl_session_t *session)
+@@ -1710,6 +1711,428 @@ ngx_ssl_set_session(ngx_connection_t *c, ngx_ssl_session_t *session)
      return NGX_OK;
  }
  
@@ -208,6 +208,54 @@ index 7b0417e4f..d47e43c1b 100644
 +        }
 +    }
 +
++    /* supported_versions (ext 43): 1-byte list length, then u16 wire
++     * versions.  Raw network-order copy; GREASE is filtered by the
++     * fingerprint code. */
++    c->ssl->supported_versions = NULL;
++    c->ssl->supported_versions_sz = 0;
++    if (SSL_client_hello_get0_ext(s, 43, &ext_data, &len)
++        && len >= 3 && ((len - 1) & 1) == 0
++        && (size_t) ext_data[0] == len - 1)
++    {
++        c->ssl->supported_versions = ngx_palloc(c->pool, len - 1);
++        if (c->ssl->supported_versions != NULL) {
++            ngx_memcpy(c->ssl->supported_versions, ext_data + 1, len - 1);
++            c->ssl->supported_versions_sz = (len - 1) / 2;
++        }
++    }
++
++    /* ALPN (ext 16): u16 protocol-list length, then per-protocol
++     * u8 length + bytes.  Only the first protocol feeds JA4. */
++    c->ssl->alpn_first.data = NULL;
++    c->ssl->alpn_first.len = 0;
++    if (SSL_client_hello_get0_ext(s, 16, &ext_data, &len)
++        && len >= 4
++        && (size_t) ((ext_data[0] << 8) | ext_data[1]) == len - 2
++        && ext_data[2] >= 1
++        && (size_t) ext_data[2] <= len - 3)
++    {
++        c->ssl->alpn_first.data = ngx_pnalloc(c->pool, ext_data[2]);
++        if (c->ssl->alpn_first.data != NULL) {
++            ngx_memcpy(c->ssl->alpn_first.data, ext_data + 3, ext_data[2]);
++            c->ssl->alpn_first.len = ext_data[2];
++        }
++    }
++
++    /* signature_algorithms (ext 13): 2-byte list length, then u16 wire
++     * IDs.  Stored in network byte order, ClientHello order preserved. */
++    c->ssl->sig_algs = NULL;
++    c->ssl->sig_algs_sz = 0;
++    if (SSL_client_hello_get0_ext(s, 13, &ext_data, &len)
++        && len >= 4 && ((len - 2) & 1) == 0
++        && (size_t) ((ext_data[0] << 8) | ext_data[1]) == len - 2)
++    {
++        c->ssl->sig_algs = ngx_palloc(c->pool, len - 2);
++        if (c->ssl->sig_algs != NULL) {
++            ngx_memcpy(c->ssl->sig_algs, ext_data + 2, len - 2);
++            c->ssl->sig_algs_sz = (len - 2) / 2;
++        }
++    }
++
 +    c->ssl->fingerprints_collected = 1;
 +
 +    return 1;
@@ -215,26 +263,205 @@ index 7b0417e4f..d47e43c1b 100644
 +
 +#endif
 +/* ----- JA3 HACK END -------------------------------------------------------*/
++
++/* ----- JA4 HACK START -----------------------------------------------------*/
++#if OPENSSL_VERSION_NUMBER >= 0x10101000L
++
++#ifndef NGX_SSL_IS_GREASE
++#define NGX_SSL_IS_GREASE(v) \
++    (((v) & 0x0f0f) == 0x0a0a && ((v) & 0xff) == (((v) >> 8) & 0xff))
++#endif
++
++
++/* Parse a TLS extension list from a ServerHello or EncryptedExtensions
++ * body.  Accumulates non-GREASE extension type codes (wire order) into
++ * ja4s_extensions and extracts ALPN and supported_versions for JA4S.
++ */
++static void
++ngx_ssl_ja4s_parse_exts(ngx_connection_t *c, const unsigned char *p,
++    size_t len)
++{
++    const unsigned char    *end = p + len;
++    const unsigned char    *cur;
++    size_t                  count;
++    size_t                  i;
++    unsigned short          type;
++    uint16_t                ext_data_len;
++    uint16_t                v;
++    unsigned char           proto_len;
++    unsigned short         *new_exts;
++
++    /* first pass: count non-GREASE extensions; capture ALPN and
++     * supported_versions */
++    count = 0;
++    for (cur = p; (size_t) (end - cur) >= 4; ) {
++        type         = ((unsigned short) cur[0] << 8) | cur[1];
++        ext_data_len = ((uint16_t) cur[2] << 8) | cur[3];
++        cur += 4;
++
++        if ((size_t) (end - cur) < ext_data_len) {
++            break;
++        }
++
++        /* ALPN (0x0010): list_len(2) + proto_len(1) + proto */
++        if (type == 0x0010 && ext_data_len >= 4) {
++            proto_len = cur[2];
++            if (proto_len > 0 && (size_t) (3 + proto_len) <= ext_data_len) {
++                c->ssl->ja4s_alpn[0] = cur[3];
++                c->ssl->ja4s_alpn[1] = cur[3 + proto_len - 1];
++            }
++        }
++
++        /* supported_versions (0x002b): 2-byte selected version */
++        if (type == 0x002b && ext_data_len >= 2) {
++            v = ((uint16_t) cur[0] << 8) | cur[1];
++            if (v >= 0x0304) {
++                c->ssl->ja4s_version = v;
++            }
++        }
++
++        if (!NGX_SSL_IS_GREASE(type)) {
++            count++;
++        }
++
++        cur += ext_data_len;
++    }
++
++    if (count == 0) {
++        return;
++    }
++
++    new_exts = ngx_pnalloc(c->pool,
++                           (c->ssl->ja4s_extensions_sz + count)
++                           * sizeof(unsigned short));
++    if (new_exts == NULL) {
++        return;
++    }
++
++    if (c->ssl->ja4s_extensions_sz > 0 && c->ssl->ja4s_extensions != NULL) {
++        ngx_memcpy(new_exts, c->ssl->ja4s_extensions,
++                   c->ssl->ja4s_extensions_sz * sizeof(unsigned short));
++    }
++
++    /* second pass: fill in wire order */
++    i = c->ssl->ja4s_extensions_sz;
++    for (cur = p; (size_t) (end - cur) >= 4; ) {
++        type         = ((unsigned short) cur[0] << 8) | cur[1];
++        ext_data_len = ((uint16_t) cur[2] << 8) | cur[3];
++        cur += 4;
++        if ((size_t) (end - cur) < ext_data_len) {
++            break;
++        }
++        if (!NGX_SSL_IS_GREASE(type)) {
++            new_exts[i++] = type;
++        }
++        cur += ext_data_len;
++    }
++
++    c->ssl->ja4s_extensions     = new_exts;
++    c->ssl->ja4s_extensions_sz += count;
++}
++
++
++/* Installed on client-mode (upstream) SSL connections.  Fires for every
++ * handshake message from the backend server; captures the ServerHello
++ * cipher and extensions plus the EncryptedExtensions for JA4S.
++ */
++static void
++ngx_ssl_ja4s_msg_callback(int write_p, int version, int content_type,
++    const void *buf, size_t len, SSL *ssl, void *arg)
++{
++    const unsigned char    *p = buf;
++    ngx_connection_t       *c;
++    size_t                  session_id_len;
++    size_t                  off;
++    uint16_t                ext_total;
++
++    (void) version;
++    (void) arg;
++
++    /* only care about incoming handshake records */
++    if (write_p != 0) {
++        return;
++    }
++    if (content_type != SSL3_RT_HANDSHAKE) {
++        return;
++    }
++
++    c = ngx_ssl_get_connection(ssl);
++
++    if (c == NULL || c->ssl == NULL) {
++        return;
++    }
++    if (len < 4) {
++        return;
++    }
++
++    /* ServerHello (type 0x02) */
++    if (p[0] == 0x02) {
++        if (len < 44) {
++            return;
++        }
++        /* layout: msg_type(1) body_len(3) legacy_ver(2) random(32)
++         * sid_len(1) */
++        session_id_len = p[38];
++        off = 39 + session_id_len;
++        if (off + 5 > len) {
++            return;
++        }
++        c->ssl->ja4s_cipher = ((unsigned short) p[off] << 8) | p[off + 1];
++        off += 3; /* cipher(2) + compression_method(1) */
++        if (off + 2 > len) {
++            return;
++        }
++        ext_total = ((uint16_t) p[off] << 8) | p[off + 1];
++        off += 2;
++        /* legacy_version fallback; supported_versions overrides */
++        if (c->ssl->ja4s_version == 0) {
++            c->ssl->ja4s_version = ((uint16_t) p[4] << 8) | p[5];
++        }
++        if (off + ext_total <= len) {
++            ngx_ssl_ja4s_parse_exts(c, p + off, ext_total);
++        }
++        return;
++    }
++
++    /* EncryptedExtensions (type 0x08) -- TLS 1.3 only */
++    if (p[0] == 0x08 && len >= 6) {
++        ext_total = ((uint16_t) p[4] << 8) | p[5];
++        if ((size_t) (6 + ext_total) <= len) {
++            ngx_ssl_ja4s_parse_exts(c, p + 6, ext_total);
++        }
++    }
++}
++#endif
++/* ----- JA4 HACK END -------------------------------------------------------*/
  
  ngx_int_t
  ngx_ssl_handshake(ngx_connection_t *c)
-@@ -1730,6 +1930,11 @@ ngx_ssl_handshake(ngx_connection_t *c)
+@@ -1730,6 +2151,17 @@ ngx_ssl_handshake(ngx_connection_t *c)
  
      ngx_ssl_clear_error(c->log);
  
 +#if OPENSSL_VERSION_NUMBER >= 0x10101000L
-+    SSL_CTX_set_client_hello_cb(c->ssl->session_ctx, ngx_SSL_early_cb_fn, c);
-+    SSL_set_msg_callback(c->ssl->connection, ngx_SSL_msg_cb_fn);
++    if (SSL_is_server(c->ssl->connection)) {
++        SSL_CTX_set_client_hello_cb(c->ssl->session_ctx,
++                                    ngx_SSL_early_cb_fn, NULL);
++        SSL_set_msg_callback(c->ssl->connection, ngx_SSL_msg_cb_fn);
++
++    } else {
++        SSL_set_msg_callback(c->ssl->connection, ngx_ssl_ja4s_msg_callback);
++    }
 +#endif
 +
      n = SSL_do_handshake(c->ssl->connection);
  
      ngx_log_debug1(NGX_LOG_DEBUG_EVENT, c->log, 0, "SSL_do_handshake: %d", n);
 diff --git a/src/event/ngx_event_openssl.h b/src/event/ngx_event_openssl.h
-index c9e86d9c0..1e3dd53a5 100644
+index c9e86d9c0..7ea9e8b70 100644
 --- a/src/event/ngx_event_openssl.h
 +++ b/src/event/ngx_event_openssl.h
-@@ -119,6 +119,25 @@ struct ngx_ssl_connection_s {
+@@ -119,6 +119,44 @@ struct ngx_ssl_connection_s {
      unsigned                    in_ocsp:1;
      unsigned                    early_preread:1;
      unsigned                    write_blocked:1;
@@ -257,6 +484,25 @@ index c9e86d9c0..1e3dd53a5 100644
 +    unsigned                    fingerprints_collected:1;
 +#endif
 +/* ----- JA3 HACK END -------------------------------------------------------*/
++
++/* ----- JA4 HACK START -----------------------------------------------------*/
++#if OPENSSL_VERSION_NUMBER >= 0x10101000L
++
++    size_t                      supported_versions_sz;
++    unsigned short             *supported_versions;
++
++    ngx_str_t                   alpn_first;
++
++    size_t                      sig_algs_sz;
++    unsigned short             *sig_algs;
++
++    unsigned short              ja4s_version;
++    unsigned char               ja4s_alpn[2];
++    unsigned short              ja4s_cipher;
++    size_t                      ja4s_extensions_sz;
++    unsigned short             *ja4s_extensions;
++#endif
++/* ----- JA4 HACK END -------------------------------------------------------*/
  };
  
  

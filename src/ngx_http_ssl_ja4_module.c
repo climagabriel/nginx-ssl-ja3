@@ -66,6 +66,7 @@ ngx_http_ssl_ja4_var(ngx_http_request_t *r,
     ngx_str_t      fp = ngx_null_string;
 
     if (r->connection == NULL) {
+        v->not_found = 1;
         return NGX_OK;
     }
 
@@ -115,9 +116,10 @@ ngx_http_ssl_ja4_init(ngx_conf_t *cf)
                 &ngx_http_ssl_ja4_variables_list[l].name,
                 ngx_http_ssl_ja4_variables_list[l].flags);
         if (v == NULL) {
-            continue;
+            return NGX_ERROR;
         }
-        *v = ngx_http_ssl_ja4_variables_list[l];
+        v->get_handler = ngx_http_ssl_ja4_variables_list[l].get_handler;
+        v->data        = ngx_http_ssl_ja4_variables_list[l].data;
     }
 
     return NGX_OK;
